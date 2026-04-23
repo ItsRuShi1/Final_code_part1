@@ -1,0 +1,63 @@
+{
+  "camera": {
+    "index": 0,
+    "rotate_180": true
+  },
+  "belt": {
+    "speed_mm_s": 21.0,
+    "motor_steps_s": 5000,
+    "speed_start_ratio": 0.25,
+    "speed_finish_ratio": 0.85
+  },
+  "vision": {
+    "pixel_corners": [
+      [
+        387,
+        409
+      ],
+      [
+        126,
+        403
+      ],
+      [
+        140,
+        112
+      ],
+      [
+        391,
+        111
+      ]
+    ],
+    "physical_corners_mm": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        130.0,
+        0.0
+      ],
+      [
+        130.0,
+        130.0
+      ],
+      [
+        0.0,
+        130.0
+      ]
+    ],
+    "exit_threshold_ratio": 0.85,
+    "missing_tolerance_frames": 2,
+    "model_path": "model/best.pt"
+  },
+  "robot": {
+    "serial_port": "COM3",
+    "baud": 115200,
+    "offset_to_robot_mm": 160.0,
+    "max_y_reach_mm": 100.0,
+    "safe_z_mm": -10.0,
+    "pick_z_mm": -100.0,
+    "lead_time_s": 0.4,
+    "motor_speed": 5000
+  }
+}

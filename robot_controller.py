@@ -13,7 +13,7 @@ class ESP32Robot:
 
         # ── Z HEIGHTS ────────────────────────────────────────────────────────
         self.SAFE_Z  = -10.0
-        self.PICK_Z  = -57.0
+        self.PICK_Z  = -100.0
         self.THROW_Z = -55.0    # deeper into bin — less stone above jaws = less wedging
 
         # ── TRASH BOX POSITION ───────────────────────────────────────────────
@@ -31,7 +31,7 @@ class ESP32Robot:
         # Compensates for belt movement during MOVE_DOWN_T descent only.
         # Tune: arm touches behind object → increase
         #       arm touches ahead of object → decrease
-        self.LEAD_TIME = 0.0
+        self.LEAD_TIME = 0.4
 
         # ── MOTOR SPEED ──────────────────────────────────────────────────────
         self.MOTOR_SPEED = 5000
@@ -148,13 +148,14 @@ class ESP32Robot:
 
                 self.send(f"IK[{target_x:.2f},{future_y:.2f},{self.SAFE_Z:.2f}]")
                 print(f"    [nudge {i+1}] aim Y={future_y:.1f}mm  object Y={cy:.1f}mm")
-                time.sleep(NUDGE_INTERVAL)
 
                 # Exit nudge loop when object is within 20mm of arm's current aim
                 # — arm is close enough, time to descend
                 if abs(cy - future_y) < 20.0:
                     print(f"    [nudge] converged — descending")
                     break
+                
+                time.sleep(NUDGE_INTERVAL)
 
             # ── DESCEND ───────────────────────────────────────────────────────
             # One final live recalculation at the exact moment of descent.

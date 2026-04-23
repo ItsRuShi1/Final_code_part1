@@ -1,23 +1,32 @@
 #include "Dkinematics.h"
 #include "motion.h"  // Include the motion class for interpolation functions
 #include <SCServo.h>  // Include the SCServo library for serial-based servo control
-#include <ESP32Servo.h>  // Include the ESP32Servo library
 SMS_STS st;
-Servo solenoidValve;  // Servo object to control the solenoid valve
-Servo motor;          // Servo object to control the motor
 #include <algorithm> 
-#include <AccelStepper.h>
 // Define the UART pins and baud rate for servo communication
 #define S_RXD 18
 #define S_TXD 19
-#define stepPin 35
-#define dirPin 34
+#define stepPin 26 // Changed from 35 (INPUT ONLY on ESP32)
+#define dirPin 27  // Changed from 34 (INPUT ONLY on ESP32)
+
+// Gripper is the 4th ST/SMS servo on the same serial bus as the arm motors.
+u8 GRIPPER_SERVO_ID = 4;
+const s16 GRIPPER_RELEASE_POSITION = 1200;
+const s16 GRIPPER_GRIP_POSITION = 2800;
+const u16 GRIPPER_SPEED = 1500;
+const u8 GRIPPER_ACC = 50;
+
+// Optional suction outputs for pump/valve hardware.
+const int SUCTION_VALVE_PIN = 14;
+const int SUCTION_PUMP_PIN = 4;
+const int SUCTION_STATUS_PIN = 33;
+const int VALVE_SUCTION_ON_LEVEL = LOW;
+const int VALVE_SUCTION_OFF_LEVEL = HIGH;
+const int PUMP_ON_LEVEL = HIGH;
+const int PUMP_OFF_LEVEL = LOW;
 // Define the servo position range for ST servos
 const int ST_MIN_POSITION = 0;
 const int ST_MAX_POSITION = 4095;
-
-AccelStepper stepper = AccelStepper(AccelStepper::DRIVER, stepPin, dirPin);
-
 
 // Calculate the bits per degree based on the defined range for ST servos
 const float ST_SERVO_RESOLUTION = (ST_MAX_POSITION - ST_MIN_POSITION) / 360.0f;
@@ -52,10 +61,14 @@ bool loopRunActive = false;
 // Variables for stepper motor control
 bool stepperRunning = false;
 bool stepperDirection = true; // true = forward, false = backward
-float stepperSpeed = 1000.0; // steps per second
-float stepperAcceleration = 500.0; // steps per second squared
+const float DEFAULT_STEPPER_SPEED = 5000.0; // steps per second
+const float MAX_STEPPER_SPEED = 12000.0; // steps per second
+float stepperSpeed = DEFAULT_STEPPER_SPEED; // steps per second
+float stepperAcceleration = 4000.0; // steps per second squared
 long stepperMaxPosition = 2000; // Maximum position for continuous motion
 long stepperMinPosition = 0; // Minimum position for continuous motion
+const int STEPPER_PWM_CHANNEL = 0;
+const int STEPPER_PWM_RESOLUTION = 8;
 
 // Map angle to servo position for ST servos
 int angleToSTPosition(float angle) {
@@ -66,22 +79,25 @@ int angleToSTPosition(float angle) {
 
 void setup() {
     Serial.begin(115200);
+    Serial.setTimeout(20);
     Serial1.begin(1000000, SERIAL_8N1, S_RXD, S_TXD);
     st.pSerial = &Serial1;
     Dkinematics.init();
     Motion.init();  //  Initialize the motion system
     Serial.println("Ready to receive commands...");
 
-    solenoidValve.attach(14); // Attach the solenoid valve to pin 2
-    motor.attach(4);        // AttachS the motor to pin 15
-    solenoidValve.write(0);  // Initialize the solenoid valve to the closed position
-    motor.write(0);          // Initialize the motor to the off position
-    pinMode(33, OUTPUT);
+    setupGripperServo();
+    setupSuctionPins();
     
-    // Initialize stepper motor
-    stepper.setMaxSpeed(stepperSpeed);
-    stepper.setAcceleration(stepperAcceleration);
-    stepper.setCurrentPosition(0);
+    // Initialize conveyor stepper pulse output. LEDC keeps pulses running
+    // while arm and gripper commands are being processed.
+    pinMode(stepPin, OUTPUT);
+    pinMode(dirPin, OUTPUT);
+    digitalWrite(stepPin, LOW);
+    digitalWrite(dirPin, stepperDirection ? HIGH : LOW);
+    ledcSetup(STEPPER_PWM_CHANNEL, stepperSpeed, STEPPER_PWM_RESOLUTION);
+    ledcAttachPin(stepPin, STEPPER_PWM_CHANNEL);
+    ledcWrite(STEPPER_PWM_CHANNEL, 0);
     
     // Move to initial home positions
     moveToHomePositions();
@@ -97,29 +113,23 @@ void moveToHomePositions() {
         Motion.Data.CurrentAngle = homeAngle;
     }
 
-    solenoidValve.write(0);  // Release the gripper
-    motor.write(0);          // Turn off the motor
+    setGripperReleased();
     delay(1000);
 }
 
 // Function to move all servos synchronously
 void moveServosSynchronized(float theta1, float theta2, float theta3) {
-    Serial.println("Sending servo commands...");
-    Serial.print("Theta1: "); Serial.println(theta1);
-    Serial.print("Theta2: "); Serial.println(theta2);
-    Serial.print("Theta3: "); Serial.println(theta3);
-
     // Convert angles to positions
     int targetPosition1 = angleToSTPosition(constrain(theta1, j_1_min, j_1_max));
     int targetPosition2 = angleToSTPosition(constrain(theta2, j_2_min, j_2_max));
     int targetPosition3 = angleToSTPosition(constrain(theta3, j_3_min, j_3_max));
 
-    Serial.print("TargetPosition1: "); Serial.println(targetPosition1);
-    Serial.print("TargetPosition2: "); Serial.println(targetPosition2);
-    Serial.print("TargetPosition3: "); Serial.println(targetPosition3);
-
     u8 ID[3] = {1, 2, 3}; // Servo IDs
-    s16 Position[3] = {targetPosition1, targetPosition2, targetPosition3};
+    s16 Position[3] = {
+        static_cast<s16>(targetPosition1),
+        static_cast<s16>(targetPosition2),
+        static_cast<s16>(targetPosition3)
+    };
     u16 Speed[3] = {1500, 1500, 1500};  // You can adjust the speed if necessary
     u8 ACC[3] = {100, 100, 100};        // Set acceleration for each servo
 
@@ -128,18 +138,100 @@ void moveServosSynchronized(float theta1, float theta2, float theta3) {
 }
 
   
+void setupGripperServo() {
+    st.writeByte(GRIPPER_SERVO_ID, SMS_STS_MODE, 0);
+    st.EnableTorque(GRIPPER_SERVO_ID, 1);
+    delay(50);
+    setGripperReleased();
+}
+
+void setupSuctionPins() {
+    pinMode(SUCTION_VALVE_PIN, OUTPUT);
+    pinMode(SUCTION_PUMP_PIN, OUTPUT);
+    pinMode(SUCTION_STATUS_PIN, OUTPUT);
+    controlSuction(false);
+}
+
+void setGripperSucking() {
+    st.writeByte(GRIPPER_SERVO_ID, SMS_STS_MODE, 0);
+    st.EnableTorque(GRIPPER_SERVO_ID, 1);
+    st.WritePosEx(GRIPPER_SERVO_ID, GRIPPER_GRIP_POSITION, GRIPPER_SPEED, GRIPPER_ACC);
+}
+
+void setGripperReleased() {
+    st.writeByte(GRIPPER_SERVO_ID, SMS_STS_MODE, 0);
+    st.EnableTorque(GRIPPER_SERVO_ID, 1);
+    st.WritePosEx(GRIPPER_SERVO_ID, GRIPPER_RELEASE_POSITION, GRIPPER_SPEED, GRIPPER_ACC);
+}
+
+void moveGripperTo(s16 position) {
+    st.writeByte(GRIPPER_SERVO_ID, SMS_STS_MODE, 0);
+    st.EnableTorque(GRIPPER_SERVO_ID, 1);
+    int safePosition = constrain(position, ST_MIN_POSITION, ST_MAX_POSITION);
+    int result = st.WritePosEx(GRIPPER_SERVO_ID, safePosition, GRIPPER_SPEED, GRIPPER_ACC);
+    Serial.print("Gripper ID:");
+    Serial.print(GRIPPER_SERVO_ID);
+    Serial.print(" target:");
+    Serial.print(safePosition);
+    Serial.print(" result:");
+    Serial.println(result);
+}
+
+void printGripperFeedback() {
+    Serial.print("Gripper ID: ");
+    Serial.println(GRIPPER_SERVO_ID);
+    Serial.print("Release position: ");
+    Serial.println(GRIPPER_RELEASE_POSITION);
+    Serial.print("Grip position: ");
+    Serial.println(GRIPPER_GRIP_POSITION);
+    Serial.print("Ping: ");
+    Serial.println(st.Ping(GRIPPER_SERVO_ID));
+    Serial.print("Position: ");
+    Serial.println(st.ReadPos(GRIPPER_SERVO_ID));
+}
+
+void scanServos() {
+    Serial.println("Scanning servo IDs 1-10...");
+    for (int id = 1; id <= 10; id++) {
+        int ping = st.Ping(id);
+        if (ping != -1) {
+            Serial.print("Servo found ID: ");
+            Serial.println(ping);
+        }
+        delay(30);
+    }
+    Serial.println("Scan done");
+}
+
+void testGripperSweep() {
+    Serial.println("Testing gripper sweep");
+    moveGripperTo(GRIPPER_RELEASE_POSITION);
+    delay(900);
+    moveGripperTo(GRIPPER_GRIP_POSITION);
+    delay(900);
+    moveGripperTo(GRIPPER_RELEASE_POSITION);
+    Serial.println("Gripper sweep done");
+}
+
 void controlGripper(bool suck) {
     if (suck) {
-        digitalWrite(33,HIGH);
-        solenoidValve.write(0);
-        // if  // Suck (open the valve)
-        motor.write(180);   
-        Serial.println("Sucking");     // Turn on the motor
+        setGripperSucking();
     } else {
-        digitalWrite(33,LOW);
-        solenoidValve.write(180);  // Release (close the valve)
-        motor.write(0);    
-        Serial.println("Releasing");        // Turn off the motor
+        setGripperReleased();
+    }
+}
+
+void controlSuction(bool enabled) {
+    if (enabled) {
+        digitalWrite(SUCTION_VALVE_PIN, VALVE_SUCTION_ON_LEVEL);
+        digitalWrite(SUCTION_PUMP_PIN, PUMP_ON_LEVEL);
+        digitalWrite(SUCTION_STATUS_PIN, HIGH);
+        Serial.println("Suction on");
+    } else {
+        digitalWrite(SUCTION_VALVE_PIN, VALVE_SUCTION_OFF_LEVEL);
+        digitalWrite(SUCTION_PUMP_PIN, PUMP_OFF_LEVEL);
+        digitalWrite(SUCTION_STATUS_PIN, LOW);
+        Serial.println("Suction off");
     }
 }
 
@@ -410,36 +502,17 @@ void moveToPosition(String direction) {
 }
 
 void StepperFunctions() {
+}
+
+void applyStepperSpeed() {
+    digitalWrite(dirPin, stepperDirection ? HIGH : LOW);
+    ledcSetup(STEPPER_PWM_CHANNEL, stepperSpeed, STEPPER_PWM_RESOLUTION);
+    ledcAttachPin(stepPin, STEPPER_PWM_CHANNEL);
     if (stepperRunning) {
-        // Check if stepper has reached the end of travel
-        long currentPos = stepper.currentPosition();
-        
-        if (stepperDirection) {
-            // Moving forward - continue in forward direction
-            if (currentPos >= stepperMaxPosition) {
-                // Reset to min position and continue forward (wrap around)
-                stepper.setCurrentPosition(stepperMinPosition);
-                stepper.moveTo(stepperMaxPosition);
-                Serial.println("Stepper: Reached max position, wrapping to start");
-            } else if (!stepper.isRunning()) {
-                // Continue moving forward if not at max position
-                stepper.moveTo(stepperMaxPosition);
-            }
-        } else {
-            // Moving backward - continue in backward direction
-            if (currentPos <= stepperMinPosition) {
-                // Reset to max position and continue backward (wrap around)
-                stepper.setCurrentPosition(stepperMaxPosition);
-                stepper.moveTo(stepperMinPosition);
-                Serial.println("Stepper: Reached min position, wrapping to end");
-            } else if (!stepper.isRunning()) {
-                // Continue moving backward if not at min position
-                stepper.moveTo(stepperMinPosition);
-            }
-        }
-        
-        // Run the stepper motor
-        stepper.run();
+        ledcWrite(STEPPER_PWM_CHANNEL, 128);
+    } else {
+        ledcWrite(STEPPER_PWM_CHANNEL, 0);
+        digitalWrite(stepPin, LOW);
     }
 }
 
@@ -544,13 +617,6 @@ void loop() {
 
             Angle angleposition;
             if (Dkinematics.InverseKinematicsCalculations(point, angleposition)) {
-                Serial.print("IK Result -> Theta1: ");
-                Serial.print(angleposition.Theta1);
-                Serial.print(", Theta2: ");
-                Serial.print(angleposition.Theta2);
-                Serial.print(", Theta3: ");
-                Serial.println(angleposition.Theta3);
-
                 moveServosSynchronized(angleposition.Theta1, angleposition.Theta2, angleposition.Theta3);
 
                 Motion.Data.CurrentPoint = point;
@@ -570,6 +636,46 @@ void loop() {
         else if (input.startsWith("release")) {
             controlGripper(false);
             lastGripperState = false;
+        }
+        else if (input.startsWith("gripper_status")) {
+            printGripperFeedback();
+        }
+        else if (input.startsWith("scan_servos")) {
+            scanServos();
+        }
+        else if (input.startsWith("test_gripper")) {
+            testGripperSweep();
+        }
+        else if (input.startsWith("gripper_id")) {
+            input.remove(0, 10);
+            input.trim();
+            int newId = input.toInt();
+            if (newId >= 1 && newId <= 253) {
+                GRIPPER_SERVO_ID = static_cast<u8>(newId);
+                Serial.print("Gripper servo ID set to: ");
+                Serial.println(GRIPPER_SERVO_ID);
+            } else {
+                Serial.println("Invalid gripper ID");
+            }
+        }
+        else if (input.startsWith("gripper")) {
+            input.remove(0, 7);
+            input.trim();
+            moveGripperTo(static_cast<s16>(input.toInt()));
+        }
+        else if (input.startsWith("grip") || input.startsWith("close_gripper")) {
+            controlGripper(true);
+            lastGripperState = true;
+        }
+        else if (input.startsWith("open_gripper")) {
+            controlGripper(false);
+            lastGripperState = false;
+        }
+        else if (input.startsWith("suction_on")) {
+            controlSuction(true);
+        }
+        else if (input.startsWith("suction_off")) {
+            controlSuction(false);
         } 
         else if (input.startsWith("move")) {
             moveToPosition(input);
@@ -580,31 +686,27 @@ void loop() {
         } 
         else if (input.startsWith("StartStepper")) {
             stepperRunning = true;
-            stepper.setMaxSpeed(stepperSpeed);
-            stepper.setAcceleration(stepperAcceleration);
-            if (stepperDirection) {
-                stepper.moveTo(stepperMaxPosition);
-            } else {
-                stepper.moveTo(stepperMinPosition);
-            }
+            applyStepperSpeed();
             Serial.println("Stepper motor started");
         }
         else if (input.startsWith("StopStepper")) {
             stepperRunning = false;
-            stepper.stop();
+            applyStepperSpeed();
             Serial.println("Stepper motor stopped");
         }
         else if (input.startsWith("SetSpeed")) {
             input.remove(0, 8); // Remove "SetSpeed"
             input.trim();
             float newSpeed = input.toFloat();
-            if (newSpeed > 0 && newSpeed <= 2000) {
+            if (newSpeed > 0 && newSpeed <= MAX_STEPPER_SPEED) {
                 stepperSpeed = newSpeed;
-                stepper.setMaxSpeed(stepperSpeed);
+                applyStepperSpeed();
                 Serial.print("Stepper speed set to: ");
                 Serial.println(stepperSpeed);
             } else {
-                Serial.println("Invalid speed. Please use a value between 1 and 2000 steps/second");
+                Serial.print("Invalid speed. Please use a value between 1 and ");
+                Serial.print(MAX_STEPPER_SPEED);
+                Serial.println(" steps/second");
             }
         }
         else if (input.startsWith("SetAcceleration")) {
@@ -613,7 +715,6 @@ void loop() {
             float newAccel = input.toFloat();
             if (newAccel > 0 && newAccel <= 2000) {
                 stepperAcceleration = newAccel;
-                stepper.setAcceleration(stepperAcceleration);
                 Serial.print("Stepper acceleration set to: ");
                 Serial.println(stepperAcceleration);
             } else {
@@ -622,13 +723,7 @@ void loop() {
         }
         else if (input.startsWith("ChangeDirection")) {
             stepperDirection = !stepperDirection;
-            if (stepperRunning) {
-                if (stepperDirection) {
-                    stepper.moveTo(stepperMaxPosition);
-                } else {
-                    stepper.moveTo(stepperMinPosition);
-                }
-            }
+            applyStepperSpeed();
             Serial.print("Stepper direction changed to: ");
             Serial.println(stepperDirection ? "Forward" : "Backward");
         }
